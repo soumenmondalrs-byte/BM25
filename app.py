@@ -13,7 +13,7 @@ import streamlit as st
 # ==========================================
 # ০. GOOGLE APPS SCRIPT WEB APP URL (এখানে আপনার লিংক বসান)
 # ==========================================
-GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwHYYGj1-qkUYjDunPi7r38H7cHbFS-vkGxpQYqIfx6q-Cai1PELkO4TeBD_mUDBRum6Q/exec"  # উদাহরণ: "https://google.com"
+GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbw0TfXSOJVWQvJMXIdaAfwZk9QxEjrUjJVUb3DnEd8IHJ4dtfqsJDsoONsVS1T4QK0B/exec"  # উদাহরণ: "https://google.com"
 
 # ==========================================
 # ১. পেজ কনফিগারেশন ও সেশন স্টেট ইনিশিয়ালাইজেশন
@@ -37,6 +37,7 @@ default_states = {
     "active_doc_id": None,
     "active_doc_start": None,
     "admin_authenticated": False,
+    "local_phase2_override": False,
 }
 
 for key, val in default_states.items():
@@ -45,10 +46,35 @@ for key, val in default_states.items():
 
 
 # ==========================================
-# ২. GOOGLE SHEET ও LOCAL CSV-তে ডেটা পাঠানোর ফাংশন
+# ২. PHASE 2 গ্লোবাল লক/আনলক এবং ডেটা সেভ ফাংশন
 # ==========================================
+def check_phase2_unlocked():
+  """Google Sheet থেকে চেক করে যে Phase 2 সবার জন্য আনলক করা হয়েছে কি না।"""
+  if GOOGLE_SCRIPT_URL.strip():
+    try:
+      resp = requests.get(GOOGLE_SCRIPT_URL.strip(), timeout=8)
+      if resp.status_code == 200:
+        return bool(resp.json().get("phase2_unlocked", False))
+    except Exception:
+      pass
+  return st.session_state.local_phase2_override
+
+
+def set_phase2_global_status(unlock_bool):
+  """Admin Panel থেকে Phase 2 সবার জন্য আনলক বা লক করে।"""
+  st.session_state.local_phase2_override = unlock_bool
+  if GOOGLE_SCRIPT_URL.strip():
+    try:
+      payload = {"action": "set_phase2_status", "unlocked": unlock_bool}
+      resp = requests.post(GOOGLE_SCRIPT_URL.strip(), json=payload, timeout=10)
+      if resp.status_code == 200:
+        return True
+    except Exception:
+      return False
+  return True
+
+
 def save_record_permanently(record_dict, sheet_name, local_csv_filename):
-  # ক. লোকাল CSV ব্যাকআপ সেভ
   df_new = pd.DataFrame([record_dict])
   if os.path.exists(local_csv_filename):
     df_new.to_csv(
@@ -67,7 +93,6 @@ def save_record_permanently(record_dict, sheet_name, local_csv_filename):
         encoding="utf-8-sig",
     )
 
-  # খ. Google Sheet-এ পাঠানো (Permanent Cloud Storage)
   if GOOGLE_SCRIPT_URL.strip():
     payload = {
         "sheet_name": sheet_name,
@@ -113,7 +138,6 @@ df_docs = load_corpus()
 # ৪. LAYER 2: HYBRID RETRIEVAL (BM25 + TF-IDF) & RE-RANKING ENGINE
 # ==========================================
 def tokenize(text):
-  """BM25-এর জন্য টেক্সটকে ছোট হাতের শব্দে (Tokens) ভাগ করে।"""
   return re.findall(r"\b\w+\b", str(text).lower())
 
 
@@ -131,12 +155,10 @@ def retrieve_documents(query, df, is_personalized, user_profile):
       + df["abstract_en"].astype(str)
   ).tolist()
 
-  # ১. TF-IDF Cosine Similarity স্কোর (0 থেকে 1 স্কেল)
   vectorizer = TfidfVectorizer(stop_words="english")
   tfidf_matrix = vectorizer.fit_transform(corpus_text + [query])
   tfidf_scores = cosine_similarity(tfidf_matrix[-1], tfidf_matrix[:-1]).flatten()
 
-  # ২. Okapi BM25 স্কোর ও নরমালাইজেশন (0 থেকে 1 স্কেল)
   tokenized_corpus = [tokenize(doc) for doc in corpus_text]
   bm25 = BM25Okapi(tokenized_corpus)
   raw_bm25_scores = np.array(bm25.get_scores(tokenize(query)))
@@ -144,7 +166,6 @@ def retrieve_documents(query, df, is_personalized, user_profile):
   max_bm25 = raw_bm25_scores.max()
   bm25_scores = raw_bm25_scores / max_bm25 if max_bm25 > 0 else raw_bm25_scores
 
-  # ৩. সম্মিলিত বেসলাইন স্কোর (50% BM25 + 50% TF-IDF)
   results = df.copy()
   results["bm25_score"] = bm25_scores
   results["tfidf_score"] = tfidf_scores
@@ -155,12 +176,10 @@ def retrieve_documents(query, df, is_personalized, user_profile):
     results = df.copy()
     results["base_score"] = 0.1
 
-  # Group A (Control Group) -> শুধুমাত্র প্রথাগত BM25 + TF-IDF বেসলাইন র‍্যাঙ্কিং
   if not is_personalized:
     results["final_score"] = results["base_score"]
     return results.sort_values(by="final_score", ascending=False)
 
-  # Group B (Experimental Group) -> User Profile অনুযায়ী Re-ranking
   u_level = user_profile.get("knowledge_level", "Beginner")
   u_goal = user_profile.get("info_need", "Learning / Conceptual Understanding")
   u_interest = user_profile.get("preferred_subtopic", "All")
@@ -171,7 +190,6 @@ def retrieve_documents(query, df, is_personalized, user_profile):
   boosts = []
   for _, row in results.iterrows():
     boost = 0.0
-    # ক. Knowledge Level Matching Boost (+0.35 / +0.15)
     if row["complexity_level"] == target_complexity:
       boost += 0.35
     elif (u_level == "Beginner" and row["complexity_level"] == "Moderate") or (
@@ -179,14 +197,12 @@ def retrieve_documents(query, df, is_personalized, user_profile):
     ):
       boost += 0.15
 
-    # খ. Preferred Sub-topic Boost (+0.20)
     if (
         u_interest != "All"
         and u_interest.lower() in str(row["sub_topic"]).lower()
     ):
       boost += 0.20
 
-    # গ. Goal-based Boost (+0.15)
     if (
         u_goal == "Academic Research / Methodology"
         and row["complexity_level"] == "Hard"
@@ -205,6 +221,9 @@ def retrieve_documents(query, df, is_personalized, user_profile):
   return results.sort_values(by="final_score", ascending=False)
 
 
+# বর্তমান Phase 2 লক স্ট্যাটাস চেক করা
+is_phase2_open = check_phase2_unlocked()
+
 # ==========================================
 # ৫. সাইডবার: রিসার্চ কন্ট্রোল ও এডমিন প্যানেল
 # ==========================================
@@ -216,7 +235,6 @@ with st.sidebar:
   )
   st.divider()
 
-  # Google Sheet সংযোগ স্ট্যাটাস
   if GOOGLE_SCRIPT_URL.strip():
     st.success("☁️ Google Sheet Cloud Sync: **Active**")
   else:
@@ -258,12 +276,36 @@ with st.sidebar:
       st.success("✅ Admin Mode Active")
       st.write(f"Loaded Corpus: **{len(df_docs)} documents**")
 
+      st.divider()
+      # --- PHASE 2 গ্লোবাল লক/আনলক কন্ট্রোল সুইচ ---
+      st.markdown("**⏳ Phase 2 (Retention Test) Access Control:**")
+      if is_phase2_open:
+        st.info("বর্তমান অবস্থা: **🔓 UNLOCKED (সবার জন্য খোলা)**")
+        if st.button(
+            "🔒 Lock Phase 2 for All Participants",
+            type="secondary",
+            use_container_width=True,
+        ):
+          with st.spinner("Phase 2 লক করা হচ্ছে..."):
+            set_phase2_global_status(False)
+          st.rerun()
+      else:
+        st.warning("বর্তমান অবস্থা: **🔒 LOCKED (সবার জন্য বন্ধ)**")
+        if st.button(
+            "🔓 Unlock Phase 2 for All Participants",
+            type="primary",
+            use_container_width=True,
+        ):
+          with st.spinner("সকল অংশগ্রহণকারীর জন্য Phase 2 আনলক করা হচ্ছে..."):
+            set_phase2_global_status(True)
+          st.rerun()
+
+      st.divider()
       has_main = os.path.exists("experiment_logs.csv")
       has_ret = os.path.exists("retention_logs.csv")
 
       if has_main:
         df_main = pd.read_csv("experiment_logs.csv")
-        st.write(f"Session Main Logs: **{len(df_main)} rows**")
         st.download_button(
             label="📥 Download Main Logs (CSV)",
             data=df_main.to_csv(index=False, encoding="utf-8-sig"),
@@ -274,7 +316,6 @@ with st.sidebar:
 
       if has_ret:
         df_ret = pd.read_csv("retention_logs.csv")
-        st.write(f"Session Retention Logs: **{len(df_ret)} rows**")
         st.download_button(
             label="📥 Download Retention Logs (CSV)",
             data=df_ret.to_csv(index=False, encoding="utf-8-sig"),
@@ -283,29 +324,7 @@ with st.sidebar:
             use_container_width=True,
         )
 
-      if has_main and has_ret:
-        df_merged = pd.merge(
-            df_main,
-            df_ret,
-            on="participant_id",
-            how="left",
-            suffixes=("", "_retention"),
-        )
-        st.download_button(
-            label="📊 Download Merged Dataset (CSV)",
-            data=df_merged.to_csv(index=False, encoding="utf-8-sig"),
-            file_name="SmartLib_Complete_Merged_Data.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-
-      if not has_main and not has_ret:
-        st.caption(
-            "বর্তমান সেশনে লোকাল CSV নেই (সব ডেটা সরাসরি আপনার Google Sheet-এ"
-            " জমা হচ্ছে)।"
-        )
-
-      if st.button("🔒 Lock Admin Panel", use_container_width=True):
+      if st.button("🔐 Exit Admin Panel", use_container_width=True):
         st.session_state.admin_authenticated = False
         st.rerun()
 
@@ -313,9 +332,14 @@ with st.sidebar:
 # ==========================================
 # ৬. প্রধান নেভিগেশন ট্যাব (Phase 1 vs Phase 2)
 # ==========================================
+tab2_label = (
+    "🔓 Phase 2: 24-Hour Retention Test (Open)"
+    if is_phase2_open
+    else "🔒 Phase 2: 24-Hour Retention Test (Locked by Admin)"
+)
 main_tab, retention_tab = st.tabs([
     "🧪 Phase 1: Main Experiment (Pre-Test, Search & Post-Test)",
-    "⏳ Phase 2: 24-Hour Retention Test (মনে রাখার ক্ষমতা যাচাই)",
+    tab2_label,
 ])
 
 
@@ -328,7 +352,7 @@ with main_tab:
     st.markdown("""
         এই গবেষণাটি তথ্য অনুসন্ধান ব্যবস্থায় (Information Retrieval System) **User Modelling এবং Personalization**-এর মাধ্যমে ব্যবহারকারীর **তথ্য আত্তীকরণ (Information Assimilation)** কতটা উন্নত হয় তা যাচাই করার জন্য পরিচালিত হচ্ছে।
         * আপনার সকল তথ্য ও সার্চ লগ সম্পূর্ণ গোপন (Anonymized) রাখা হবে এবং শুধুমাত্র একাডেমিক গবেষণার কাজে ব্যবহৃত হবে।
-        * প্রথম ধাপটি শেষ করতে প্রায় **১৫–২০ মিনিট** সময় লাগবে এবং **২৪ ঘণ্টা পর** দ্বিতীয় ট্যাবে গিয়ে একটি সংক্ষিপ্ত Retention Test দিতে হবে।
+        * প্রথম ধাপটি শেষ করতে প্রায় **১৫–২০ মিনিট** সময় লাগবে এবং **২৪ ঘণ্টা পর** গবেষক যখন দ্বিতীয় ধাপটি আনলক করবেন, তখন **Phase 2** ট্যাবে গিয়ে একটি সংক্ষিপ্ত Retention Test দিতে হবে।
         """)
 
     col1, col2 = st.columns(2)
@@ -864,9 +888,10 @@ with main_tab:
       st.warning(f"⚠️ {gs_msg}")
 
     st.warning(
-        "⏰ **গুরুত্বপূর্ণ নির্দেশনা:** আগামীকাল (২৪ ঘণ্টা পর) পুনরায় এই লিংকে"
-        " এসে উপরের **'⏳ Phase 2: 24-Hour Retention Test'** ট্যাবে ক্লিক করে"
-        " আপনার **Participant ID** দিয়ে ২ মিনিটের একটি সংক্ষিপ্ত কুইজ দেবেন।"
+        "⏰ **গুরুত্বপূর্ণ নির্দেশনা:** আগামীকাল (২৪ ঘণ্টা পর) গবেষক যখন"
+        " দ্বিতীয় ধাপটি উন্মুক্ত করবেন, তখন পুনরায় এই লিংকে এসে **Phase 2:**"
+        " ট্যাবে ক্লিক করে আপনার **Participant ID** দিয়ে ২ মিনিটের একটি"
+        " সংক্ষিপ্ত কুইজ দেবেন।"
     )
 
     rec = st.session_state.last_record
@@ -884,151 +909,170 @@ with main_tab:
     )
 
     if st.button("🔄 পরবর্তী অংশগ্রহণকারীর জন্য নতুন সেশন শুরু করুন"):
+      keep_keys = {"admin_authenticated", "local_phase2_override"}
       for key in default_states:
-        if key != "admin_authenticated":
+        if key not in keep_keys:
           st.session_state[key] = default_states[key]
       st.rerun()
 
 
 # ==============================================================================
-# TAB 2: PHASE 2 - 24-HOUR RETENTION TEST
+# TAB 2: PHASE 2 - 24-HOUR RETENTION TEST (ADMIN LOCKED BY DEFAULT)
 # ==============================================================================
 with retention_tab:
-  st.header("⏳ ২৪ ঘণ্টা পরের স্মৃতি ও তথ্য ধারণ পরীক্ষা (24-Hour Retention Test)")
-  st.markdown("""
-    গতকাল আপনি **SmartLib PhD** সিস্টেমে যে ডকুমেন্টগুলো পড়েছিলেন, সেগুলোর মূল ধারণাগুলো আপনার কতটুকু মনে আছে তা যাচাই করার জন্য এই সংক্ষিপ্ত পরীক্ষাটি নেওয়া হচ্ছে।
-    * অনুগ্রহ করে কোনো বই বা ইন্টারনেট না দেখে আপনার স্মৃতি থেকে উত্তর দিন।
-    """)
-
-  with st.form("retention_form"):
-    r_pid = st.text_input(
-        "আপনার পূর্বের Participant ID লিখুন (যেমন: P_001)*",
-        value=st.session_state.participant_id,
+  # যদি অ্যাডমিন আনলক না করে থাকেন তবে প্রশ্ন সম্পূর্ণ লুকানো থাকবে
+  if not is_phase2_open:
+    st.warning(
+        "🔒 **Phase 2 (24-Hour Retention Test) বর্তমানে লক করা আছে।**"
     )
-    r_group = st.selectbox(
-        "গতকাল আপনি কোন গ্রুপে ছিলেন?*",
-        [
-            "Group B (Experimental - Personalized IR)",
-            "Group A (Control - Traditional IR)",
-        ],
+    st.info("""
+        * গবেষণার নিয়ম অনুযায়ী প্রথম ধাপ (Phase 1) শেষ করার **২৪ ঘণ্টা পর** এই পরীক্ষাটি নেওয়া হবে।
+        * প্রশ্নপত্রের গোপনীয়তা রক্ষার্থে এটি বর্তমানে বন্ধ রাখা হয়েছে। নির্ধারিত সময়ে গবেষক (Admin) এটি সবার জন্য একসাথে উন্মুক্ত করবেন।
+        """)
+    if st.button("🔄 স্ট্যাটাস রিফ্রেশ করুন (Check if Unlocked)"):
+      st.rerun()
+
+  # শুধুমাত্র অ্যাডমিন আনলক করলেই নিচের ফর্মটি সবার সামনে দৃশ্যমান হবে
+  else:
+    st.header(
+        "⏳ ২৪ ঘণ্টা পরের স্মৃতি ও তথ্য ধারণ পরীক্ষা (24-Hour Retention Test)"
     )
+    st.markdown("""
+        গতকাল আপনি **SmartLib PhD** সিস্টেমে যে ডকুমেন্টগুলো পড়েছিলেন, সেগুলোর মূল ধারণাগুলো আপনার কতটুকু মনে আছে তা যাচাই করার জন্য এই সংক্ষিপ্ত পরীক্ষাটি নেওয়া হচ্ছে।
+        * অনুগ্রহ করে কোনো বই বা ইন্টারনেট না দেখে আপনার স্মৃতি থেকে উত্তর দিন।
+        """)
 
-    st.divider()
-    st.subheader("স্মৃতি যাচাই প্রশ্নাবলি (Retention Questions)")
+    with st.form("retention_form"):
+      r_pid = st.text_input(
+          "আপনার পূর্বের Participant ID লিখুন (যেমন: P_001)*",
+          value=st.session_state.participant_id,
+      )
+      r_group = st.selectbox(
+          "গতকাল আপনি কোন গ্রুপে ছিলেন?*",
+          [
+              "Group B (Experimental - Personalized IR)",
+              "Group A (Control - Traditional IR)",
+          ],
+      )
 
-    rq1 = st.radio(
-        "১. অ্যাডাপ্টিভ ইন্টেলিজেন্ট টিউটরিং সিস্টেম (ITS) শিক্ষার্থীদের পড়াশোনার"
-        " কঠিনতা কীভাবে নিয়ন্ত্রণ করে?",
-        [
-            "শিক্ষার্থীর বর্তমান জ্ঞানের স্তর (Knowledge State) ট্র্যাক করে"
-            " স্বয়ংক্রিয়ভাবে সহজ বা কঠিন কনটেন্ট দেখায়",
-            "সব শিক্ষার্থীকে শুধু ভিডিও লেকচার দেখায়",
-            "শিক্ষার্থীদের পরীক্ষার নম্বর কমিয়ে দেয়",
-        ],
-        index=None,
-    )
+      st.divider()
+      st.subheader("স্মৃতি যাচাই প্রশ্নাবলি (Retention Questions)")
 
-    rq2 = st.radio(
-        "২. জেনারেটিভ এআই (Generative AI) কীভাবে শিক্ষার্থীদের একাডেমিক"
-        " পারফরম্যান্স উন্নত করে?",
-        [
-            "জটিল বিষয়গুলো সহজ ভাষায় ও ধাপে ধাপে ব্যাখ্যা করে ব্যক্তিগত"
-            " টিউটরের মতো কাজ করে",
-            "শিক্ষার্থীদের হয়ে সম্পূর্ণ থিসিস লিখে জমা দিয়ে দেয়",
-            "ক্লাসের উপস্থিতি স্বয়ংক্রিয়ভাবে বাড়িয়ে দেয়",
-        ],
-        index=None,
-    )
+      rq1 = st.radio(
+          "১. অ্যাডাপ্টিভ ইন্টেলিজেন্ট টিউটরিং সিস্টেম (ITS) শিক্ষার্থীদের"
+          " পড়াশোনার কঠিনতা কীভাবে নিয়ন্ত্রণ করে?",
+          [
+              "শিক্ষার্থীর বর্তমান জ্ঞানের স্তর (Knowledge State) ট্র্যাক করে"
+              " স্বয়ংক্রিয়ভাবে সহজ বা কঠিন কনটেন্ট দেখায়",
+              "সব শিক্ষার্থীকে শুধু ভিডিও লেকচার দেখায়",
+              "শিক্ষার্থীদের পরীক্ষার নম্বর কমিয়ে দেয়",
+          ],
+          index=None,
+      )
 
-    rq3 = st.radio(
-        "৩. ফরমেটিভ অ্যাসেসমেন্টে (Formative Assessment) এআই-ভিত্তিক গ্রেডিং"
-        " টুলের প্রধান সুবিধা কী ছিল?",
-        [
-            "লেখা জমা দেওয়ার সাথে সাথেই ভুল সংশোধনের তাৎক্ষণিক ফিডব্যাক পাওয়া",
-            "শিক্ষকদের পরিবর্তে রোবট দিয়ে ক্লাস নেওয়া",
-            "লাইব্রেরির বইয়ের সংখ্যা কমানো",
-        ],
-        index=None,
-    )
+      rq2 = st.radio(
+          "২. জেনারেটিভ এআই (Generative AI) কীভাবে শিক্ষার্থীদের একাডেমিক"
+          " পারফরম্যান্স উন্নত করে?",
+          [
+              "জটিল বিষয়গুলো সহজ ভাষায় ও ধাপে ধাপে ব্যাখ্যা করে ব্যক্তিগত"
+              " টিউটরের মতো কাজ করে",
+              "শিক্ষার্থীদের হয়ে সম্পূর্ণ থিসিস লিখে জমা দিয়ে দেয়",
+              "ক্লাসের উপস্থিতি স্বয়ংক্রিয়ভাবে বাড়িয়ে দেয়",
+          ],
+          index=None,
+      )
 
-    rq4 = st.radio(
-        "৪. পার্সোনালাইজড ইনফরমেশন রিট্রিভাল সিস্টেমে সহজ সারসংক্ষেপ ও"
-        " ভিজ্যুয়াল যুক্ত করলে শিক্ষার্থীর মস্তিষ্কের ওপর কী প্রভাব পড়ে?",
-        [
-            "Extraneous Cognitive Load (অপ্রয়োজনীয় মানসিক চাপ) কমে এবং তথ্য"
-            " দীর্ঘস্থায়ীভাবে মনে থাকে",
-            "মস্তিষ্কের ক্লান্তি বেড়ে যায়",
-            "তথ্য মনে রাখার ক্ষমতা কমে যায়",
-        ],
-        index=None,
-    )
+      rq3 = st.radio(
+          "৩. ফরমেটিভ অ্যাসেসমেন্টে (Formative Assessment) এআই-ভিত্তিক গ্রেডিং"
+          " টুলের প্রধান সুবিধা কী ছিল?",
+          [
+              "লেখা জমা দেওয়ার সাথে সাথেই ভুল সংশোধনের তাৎক্ষণিক ফিডব্যাক পাওয়া",
+              "শিক্ষকদের পরিবর্তে রোবট দিয়ে ক্লাস নেওয়া",
+              "লাইব্রেরির বইয়ের সংখ্যা কমানো",
+          ],
+          index=None,
+      )
 
-    r_recall_text = st.text_area(
-        "৫. মুক্ত স্মৃতিচারণ (Free Recall): গতকাল পঠিত আর্টিকেলগুলো থেকে আপনার"
-        " মনে থাকা ২–৩টি মূল তথ্য বা ফলাফল সংক্ষেপে লিখুন*",
-        height=110,
-    )
+      rq4 = st.radio(
+          "৪. পার্সোনালাইজড ইনফরমেশন রিট্রিভাল সিস্টেমে সহজ সারসংক্ষেপ ও"
+          " ভিজ্যুয়াল যুক্ত করলে শিক্ষার্থীর মস্তিষ্কের ওপর কী প্রভাব পড়ে?",
+          [
+              "Extraneous Cognitive Load (অপ্রয়োজনীয় মানসিক চাপ) কমে এবং তথ্য"
+              " দীর্ঘস্থায়ীভাবে মনে থাকে",
+              "মস্তিষ্কের ক্লান্তি বেড়ে যায়",
+              "তথ্য মনে রাখার ক্ষমতা কমে যায়",
+          ],
+          index=None,
+      )
 
-    submit_retention = st.form_submit_button(
-        "Retention Test জমা দিন ✅", type="primary"
-    )
+      r_recall_text = st.text_area(
+          "৫. মুক্ত স্মৃতিচারণ (Free Recall): গতকাল পঠিত আর্টিকেলগুলো থেকে আপনার"
+          " মনে থাকা ২–৩টি মূল তথ্য বা ফলাফল সংক্ষেপে লিখুন*",
+          height=110,
+      )
 
-    if submit_retention:
-      if (
-          not r_pid.strip()
-          or None in [rq1, rq2, rq3, rq4]
-          or len(r_recall_text.strip()) < 15
-      ):
-        st.error(
-            "অনুগ্রহ করে Participant ID দিন, ৪টি প্রশ্নেরই উত্তর দিন এবং মুক্ত"
-            " স্মৃতিচারণ বক্সে অন্তত ২টি বাক্য লিখুন।"
-        )
-      else:
-        r_score = 0
+      submit_retention = st.form_submit_button(
+          "Retention Test জমা দিন ✅", type="primary"
+      )
+
+      if submit_retention:
         if (
-            rq1
-            == "শিক্ষার্থীর বর্তমান জ্ঞানের স্তর (Knowledge State) ট্র্যাক করে"
-            " স্বয়ংক্রিয়ভাবে সহজ বা কঠিন কনটেন্ট দেখায়"
+            not r_pid.strip()
+            or None in [rq1, rq2, rq3, rq4]
+            or len(r_recall_text.strip()) < 15
         ):
-          r_score += 1
-        if (
-            rq2
-            == "জটিল বিষয়গুলো সহজ ভাষায় ও ধাপে ধাপে ব্যাখ্যা করে ব্যক্তিগত"
-            " টিউটরের মতো কাজ করে"
-        ):
-          r_score += 1
-        if (
-            rq3
-            == "লেখা জমা দেওয়ার সাথে সাথেই ভুল সংশোধনের তাৎক্ষণিক ফিডব্যাক"
-            " পাওয়া"
-        ):
-          r_score += 1
-        if (
-            rq4
-            == "Extraneous Cognitive Load (অপ্রয়োজনীয় মানসিক চাপ) কমে এবং তথ্য"
-            " দীর্ঘস্থায়ীভাবে মনে থাকে"
-        ):
-          r_score += 1
-
-        ret_record = {
-            "retention_timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "participant_id": r_pid.strip(),
-            "retention_group": r_group,
-            "retention_score": r_score,
-            "retention_max_score": 4,
-            "free_recall_word_count": len(r_recall_text.split()),
-            "free_recall_response": r_recall_text.strip(),
-        }
-
-        with st.spinner("Retention Test ডেটা Google Sheet-এ সেভ হচ্ছে..."):
-          gs_ok, gs_msg = save_record_permanently(
-              ret_record, "Retention_Test", "retention_logs.csv"
+          st.error(
+              "অনুগ্রহ করে Participant ID দিন, ৪টি প্রশ্নেরই উত্তর দিন এবং মুক্ত"
+              " স্মৃতিচারণ বক্সে অন্তত ২টি বাক্য লিখুন।"
           )
+        else:
+          r_score = 0
+          if (
+              rq1
+              == "শিক্ষার্থীর বর্তমান জ্ঞানের স্তর (Knowledge State) ট্র্যাক করে"
+              " স্বয়ংক্রিয়ভাবে সহজ বা কঠিন কনটেন্ট দেখায়"
+          ):
+            r_score += 1
+          if (
+              rq2
+              == "জটিল বিষয়গুলো সহজ ভাষায় ও ধাপে ধাপে ব্যাখ্যা করে ব্যক্তিগত"
+              " টিউটরের মতো কাজ করে"
+          ):
+            r_score += 1
+          if (
+              rq3
+              == "লেখা জমা দেওয়ার সাথে সাথেই ভুল সংশোধনের তাৎক্ষণিক ফিডব্যাক"
+              " পাওয়া"
+          ):
+            r_score += 1
+          if (
+              rq4
+              == "Extraneous Cognitive Load (অপ্রয়োজনীয় মানসিক চাপ) কমে এবং তথ্য"
+              " দীর্ঘস্থায়ীভাবে মনে থাকে"
+          ):
+            r_score += 1
 
-        st.balloons()
-        st.success(
-            f"🎉 ধন্যবাদ {r_pid.strip()}! আপনার ২৪ ঘণ্টা পরের Retention Test"
-            f" সফলভাবে জমা হয়েছে। আপনার স্কোর: **{r_score} / 4**"
-        )
-        if gs_ok:
-          st.info(f"☁️ {gs_msg}")
+          ret_record = {
+              "retention_timestamp": datetime.now().strftime(
+                  "%Y-%m-%d %H:%M:%S"
+              ),
+              "participant_id": r_pid.strip(),
+              "retention_group": r_group,
+              "retention_score": r_score,
+              "retention_max_score": 4,
+              "free_recall_word_count": len(r_recall_text.split()),
+              "free_recall_response": r_recall_text.strip(),
+          }
+
+          with st.spinner("Retention Test ডেটা Google Sheet-এ সেভ হচ্ছে..."):
+            gs_ok, gs_msg = save_record_permanently(
+                ret_record, "Retention_Test", "retention_logs.csv"
+            )
+
+          st.balloons()
+          st.success(
+              f"🎉 ধন্যবাদ {r_pid.strip()}! আপনার ২৪ ঘণ্টা পরের Retention Test"
+              f" সফলভাবে জমা হয়েছে। আপনার স্কোর: **{r_score} / 4**"
+          )
+          if gs_ok:
+            st.info(f"☁️ {gs_msg}")
