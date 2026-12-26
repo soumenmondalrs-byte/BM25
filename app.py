@@ -13,14 +13,14 @@ import streamlit as st
 # ==========================================
 # ০. GOOGLE APPS SCRIPT WEB APP URL (এখানে আপনার লিংক বসান)
 # ==========================================
-GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbw0TfXSOJVWQvJMXIdaAfwZk9QxEjrUjJVUb3DnEd8IHJ4dtfqsJDsoONsVS1T4QK0B/exec"  # উদাহরণ: "https://google.com"
+GOOGLE_SCRIPT_URL = ""  # উদাহরণ: "https://google.com"
 
 # ==========================================
 # ১. পেজ কনফিগারেশন ও সেশন স্টেট ইনিশিয়ালাইজেশন
 # ==========================================
 st.set_page_config(
-    page_title="SmartLib PhD: Personalized IR & Information Assimilation",
-    page_icon="📚",
+    page_title="SmartLib PhD: Cognitive Personalized IR System",
+    page_icon="🧠",
     layout="wide",
 )
 
@@ -44,12 +44,10 @@ for key, val in default_states.items():
   if key not in st.session_state:
     st.session_state[key] = val
 
-
 # ==========================================
 # ২. PHASE 2 গ্লোবাল লক/আনলক এবং ডেটা সেভ ফাংশন
 # ==========================================
 def check_phase2_unlocked():
-  """Google Sheet থেকে চেক করে যে Phase 2 সবার জন্য আনলক করা হয়েছে কি না।"""
   if GOOGLE_SCRIPT_URL.strip():
     try:
       resp = requests.get(GOOGLE_SCRIPT_URL.strip(), timeout=8)
@@ -59,9 +57,7 @@ def check_phase2_unlocked():
       pass
   return st.session_state.local_phase2_override
 
-
 def set_phase2_global_status(unlock_bool):
-  """Admin Panel থেকে Phase 2 সবার জন্য আনলক বা লক করে।"""
   st.session_state.local_phase2_override = unlock_bool
   if GOOGLE_SCRIPT_URL.strip():
     try:
@@ -72,7 +68,6 @@ def set_phase2_global_status(unlock_bool):
     except Exception:
       return False
   return True
-
 
 def save_record_permanently(record_dict, sheet_name, local_csv_filename):
   df_new = pd.DataFrame([record_dict])
@@ -113,10 +108,50 @@ def save_record_permanently(record_dict, sheet_name, local_csv_filename):
         "GOOGLE_SCRIPT_URL ফাঁকা থাকায় শুধুমাত্র লোকাল CSV-তে সেভ হয়েছে।",
     )
 
+# ==========================================
+# ৩. ডেটাসেট লোড ও স্বয়ংক্রিয় BLOOM'S TAXONOMY + JARGON ENRICHMENT
+# ==========================================
+def classify_bloom_level(text, complexity):
+  """Bloom's Taxonomy অনুযায়ী ডকুমেন্টের জ্ঞানীয় গভীরতা নির্ধারণ করে।"""
+  t = str(text).lower()
+  eval_verbs = [
+      "evaluate",
+      "empirical",
+      "framework",
+      "architecture",
+      "optimize",
+      "bayesian",
+      "algorithm",
+      "statistical",
+      "longitudinal",
+      "comparative",
+  ]
+  analyze_verbs = [
+      "analyze",
+      "impact",
+      "experiment",
+      "effect",
+      "investigate",
+      "examine",
+      "correlation",
+      "assessment",
+      "performance",
+  ]
+  if any(v in t for v in eval_verbs) or complexity == "Hard":
+    return "Evaluate & Create (High Depth)"
+  elif any(v in t for v in analyze_verbs) or complexity == "Moderate":
+    return "Apply & Analyze (Medium Depth)"
+  else:
+    return "Remember & Understand (Foundational)"
 
-# ==========================================
-# ৩. সরাসরি documents.csv ডেটাসেট লোড করা
-# ==========================================
+def compute_jargon_density(text):
+  """Cognitive Load Theory অনুযায়ী দীর্ঘ ও টেকনিক্যাল শব্দের ঘনত্ব (%) পরিমাপ করে।"""
+  words = re.findall(r"\b[a-zA-Z]+\b", str(text))
+  if not words:
+    return 0.0
+  complex_words = [w for w in words if len(w) >= 10]
+  return round((len(complex_words) / len(words)) * 100, 1)
+
 @st.cache_data
 def load_corpus():
   if not os.path.exists("documents.csv"):
@@ -126,20 +161,26 @@ def load_corpus():
         " করুন।"
     )
     st.stop()
-  df = pd.read_csv("documents.csv")
-  df = df.fillna("")
-  return df
+  df = pd.read_csv("documents.csv").fillna("")
 
+  # Bloom's Taxonomy এবং Jargon Density কলাম স্বয়ংক্রিয়ভাবে যুক্ত করা
+  df["bloom_level"] = df.apply(
+      lambda r: classify_bloom_level(
+          str(r["title_en"]) + " " + str(r["abstract_en"]),
+          str(r["complexity_level"]),
+      ),
+      axis=1,
+  )
+  df["jargon_density_pct"] = df["abstract_en"].apply(compute_jargon_density)
+  return df
 
 df_docs = load_corpus()
 
-
 # ==========================================
-# ৪. LAYER 2: HYBRID RETRIEVAL (BM25 + TF-IDF) & RE-RANKING ENGINE
+# ৪. LAYER 2: HYBRID RETRIEVAL (BM25 + TF-IDF) & COGNITIVE RE-RANKING
 # ==========================================
 def tokenize(text):
   return re.findall(r"\b\w+\b", str(text).lower())
-
 
 def retrieve_documents(query, df, is_personalized, user_profile):
   if not query.strip():
@@ -176,13 +217,18 @@ def retrieve_documents(query, df, is_personalized, user_profile):
     results = df.copy()
     results["base_score"] = 0.1
 
+  # Group A (Control Group) -> শুধুমাত্র প্রথাগত BM25 + TF-IDF র‍্যাঙ্কিং
   if not is_personalized:
     results["final_score"] = results["base_score"]
     return results.sort_values(by="final_score", ascending=False)
 
+  # Group B (Experimental Group) -> Cognitive Load + Bloom's Taxonomy Re-ranking
   u_level = user_profile.get("knowledge_level", "Beginner")
-  u_goal = user_profile.get("info_need", "Learning / Conceptual Understanding")
+  u_bloom = user_profile.get(
+      "target_bloom", "Remember & Understand (Foundational)"
+  )
   u_interest = user_profile.get("preferred_subtopic", "All")
+  u_familiarity = user_profile.get("perceived_familiarity", 3)
 
   level_map = {"Beginner": "Easy", "Intermediate": "Moderate", "Advanced": "Hard"}
   target_complexity = level_map.get(u_level, "Easy")
@@ -190,29 +236,28 @@ def retrieve_documents(query, df, is_personalized, user_profile):
   boosts = []
   for _, row in results.iterrows():
     boost = 0.0
+    # ১. Intrinsic Cognitive Load Match (Readability Complexity Match: +0.30)
     if row["complexity_level"] == target_complexity:
-      boost += 0.35
+      boost += 0.30
     elif (u_level == "Beginner" and row["complexity_level"] == "Moderate") or (
         u_level == "Advanced" and row["complexity_level"] == "Moderate"
     ):
-      boost += 0.15
+      boost += 0.12
 
+    # ২. Bloom's Taxonomy Cognitive Depth Match (+0.25)
+    if row["bloom_level"] == u_bloom:
+      boost += 0.25
+
+    # ৩. Preferred Sub-topic Match (+0.15)
     if (
         u_interest != "All"
         and u_interest.lower() in str(row["sub_topic"]).lower()
     ):
-      boost += 0.20
+      boost += 0.15
 
-    if (
-        u_goal == "Academic Research / Methodology"
-        and row["complexity_level"] == "Hard"
-    ):
-      boost += 0.15
-    elif (
-        u_goal == "Learning / Conceptual Understanding"
-        and row["complexity_level"] == "Easy"
-    ):
-      boost += 0.15
+    # ৪. Low Familiarity Jargon Penalty/Protection (CLT Extraneous Load Control)
+    if u_familiarity <= 2 and row["jargon_density_pct"] < 18.0:
+      boost += 0.10
 
     boosts.append(boost)
 
@@ -220,19 +265,14 @@ def retrieve_documents(query, df, is_personalized, user_profile):
   results["final_score"] = results["base_score"] + results["personalization_boost"]
   return results.sort_values(by="final_score", ascending=False)
 
-
-# বর্তমান Phase 2 লক স্ট্যাটাস চেক করা
 is_phase2_open = check_phase2_unlocked()
 
 # ==========================================
 # ৫. সাইডবার: রিসার্চ কন্ট্রোল ও এডমিন প্যানেল
 # ==========================================
 with st.sidebar:
-  st.title("🔬 SmartLib PhD Control")
-  st.caption(
-      "Integrating User Modelling & Personalization to Optimize Information"
-      " Assimilation"
-  )
+  st.title("🧠 SmartLib PhD Control")
+  st.caption("Cognitive User Modelling & Information Assimilation System")
   st.divider()
 
   if GOOGLE_SCRIPT_URL.strip():
@@ -246,18 +286,13 @@ with st.sidebar:
         f"**Group:** {st.session_state.group}"
     )
     if st.session_state.user_profile:
+      up = st.session_state.user_profile
       st.write(f"**Knowledge Level:** {st.session_state.knowledge_level}")
-      st.write(
-          "**Preferred Format:**"
-          f" {st.session_state.user_profile.get('format_pref', 'N/A')}"
-      )
-      st.write(
-          "**Language Support:**"
-          f" {st.session_state.user_profile.get('lang_pref', 'N/A')}"
-      )
+      st.write(f"**Bloom Target:** {up.get('target_bloom', 'N/A')}")
+      st.write(f"**Learning Style:** {up.get('learning_style', 'N/A')}")
+      st.write(f"**Familiarity:** {up.get('perceived_familiarity', 'N/A')} / 5")
 
   st.divider()
-  # গবেষকের জন্য Admin Panel
   with st.expander(
       "🔐 Researcher / Admin Panel",
       expanded=st.session_state.admin_authenticated,
@@ -277,7 +312,6 @@ with st.sidebar:
       st.write(f"Loaded Corpus: **{len(df_docs)} documents**")
 
       st.divider()
-      # --- PHASE 2 গ্লোবাল লক/আনলক কন্ট্রোল সুইচ ---
       st.markdown("**⏳ Phase 2 (Retention Test) Access Control:**")
       if is_phase2_open:
         st.info("বর্তমান অবস্থা: **🔓 UNLOCKED (সবার জন্য খোলা)**")
@@ -301,10 +335,7 @@ with st.sidebar:
           st.rerun()
 
       st.divider()
-      has_main = os.path.exists("experiment_logs.csv")
-      has_ret = os.path.exists("retention_logs.csv")
-
-      if has_main:
+      if os.path.exists("experiment_logs.csv"):
         df_main = pd.read_csv("experiment_logs.csv")
         st.download_button(
             label="📥 Download Main Logs (CSV)",
@@ -314,7 +345,7 @@ with st.sidebar:
             use_container_width=True,
         )
 
-      if has_ret:
+      if os.path.exists("retention_logs.csv"):
         df_ret = pd.read_csv("retention_logs.csv")
         st.download_button(
             label="📥 Download Retention Logs (CSV)",
@@ -327,7 +358,6 @@ with st.sidebar:
       if st.button("🔐 Exit Admin Panel", use_container_width=True):
         st.session_state.admin_authenticated = False
         st.rerun()
-
 
 # ==========================================
 # ৬. প্রধান নেভিগেশন ট্যাব (Phase 1 vs Phase 2)
@@ -342,7 +372,6 @@ main_tab, retention_tab = st.tabs([
     tab2_label,
 ])
 
-
 # ==============================================================================
 # TAB 1: PHASE 1 - MAIN EXPERIMENT
 # ==============================================================================
@@ -350,7 +379,7 @@ with main_tab:
   if st.session_state.stage == "consent":
     st.header("ধাপ ১: গবেষণা পরিচিতি ও সম্মতিপত্র (Informed Consent)")
     st.markdown("""
-        এই গবেষণাটি তথ্য অনুসন্ধান ব্যবস্থায় (Information Retrieval System) **User Modelling এবং Personalization**-এর মাধ্যমে ব্যবহারকারীর **তথ্য আত্তীকরণ (Information Assimilation)** কতটা উন্নত হয় তা যাচাই করার জন্য পরিচালিত হচ্ছে।
+        এই গবেষণাটি তথ্য অনুসন্ধান ব্যবস্থায় (Information Retrieval System) **Cognitive User Modelling (Bloom's Taxonomy ও Cognitive Load Theory ভিত্তিক)**-এর মাধ্যমে ব্যবহারকারীর **তথ্য আত্তীকরণ (Information Assimilation)** কতটা উন্নত হয় তা যাচাই করার জন্য পরিচালিত হচ্ছে।
         * আপনার সকল তথ্য ও সার্চ লগ সম্পূর্ণ গোপন (Anonymized) রাখা হবে এবং শুধুমাত্র একাডেমিক গবেষণার কাজে ব্যবহৃত হবে।
         * প্রথম ধাপটি শেষ করতে প্রায় **১৫–২০ মিনিট** সময় লাগবে এবং **২৪ ঘণ্টা পর** গবেষক যখন দ্বিতীয় ধাপটি আনলক করবেন, তখন **Phase 2** ট্যাবে গিয়ে একটি সংক্ষিপ্ত Retention Test দিতে হবে।
         """)
@@ -386,13 +415,13 @@ with main_tab:
         st.rerun()
 
   elif st.session_state.stage == "pretest":
-    st.header("ধাপ ২: ইউজার প্রোফাইলিং ও পূর্ববর্তী জ্ঞান যাচাই (Pre-Test)")
+    st.header("ধাপ ২: কগনিটিভ ইউজার প্রোফাইলিং ও প্রি-টেস্ট (Cognitive User Modelling)")
     st.caption(
-        "Layer 1: User Profiling Layer — আপনার প্রোফাইল ও জ্ঞানের স্তর নির্ধারণ"
+        "Bloom's Taxonomy & Cognitive Load Theory ভিত্তিক প্রোফাইল নির্ধারণ"
     )
 
     with st.form("pretest_form"):
-      st.subheader("ক. ব্যক্তিগত ও পছন্দের তথ্য (User Background & Preferences)")
+      st.subheader("ক. শিক্ষাগত ও কগনিটিভ প্রোফাইল (User Cognitive Profile)")
       c1, c2, c3 = st.columns(3)
       with c1:
         edu_level = st.selectbox(
@@ -404,17 +433,20 @@ with main_tab:
                 "Faculty",
             ],
         )
-        search_exp = st.selectbox(
-            "একাডেমিক সার্চ ইঞ্জিন ব্যবহারের অভিজ্ঞতা",
-            ["Beginner (<1 year)", "Moderate (1-3 years)", "Expert (3+ years)"],
+        perceived_familiarity = st.slider(
+            "AI in Education বিষয়ে আপনার পূর্ব-পরিচিতি (Perceived"
+            " Familiarity: 1 = একদমই নতুন, 5 = অত্যন্ত অভিজ্ঞ)",
+            1,
+            5,
+            3,
         )
       with c2:
-        info_need = st.selectbox(
-            "তথ্য অনুসন্ধানের মূল উদ্দেশ্য (Information Need)",
+        target_bloom = st.selectbox(
+            "তথ্য অনুসন্ধানের জ্ঞানীয় স্তর (Bloom's Cognitive Goal)",
             [
-                "Learning / Conceptual Understanding",
-                "Academic Research / Methodology",
-                "Quick Overview / Exam Prep",
+                "Remember & Understand (Foundational)",
+                "Apply & Analyze (Medium Depth)",
+                "Evaluate & Create (High Depth)",
             ],
         )
         preferred_subtopic = st.selectbox(
@@ -427,16 +459,17 @@ with main_tab:
             ],
         )
       with c3:
-        format_pref = st.selectbox(
-            "পছন্দের উপস্থাপনা ফরম্যাট (Format Preference)",
+        learning_style = st.selectbox(
+            "তথ্য বোঝার পছন্দের ধরন (Cognitive Learning Style)",
             [
-                "Easy Summary + Key Points + Visuals",
-                "Full Academic Abstract + Methodology",
-                "Balanced (Both)",
+                "Verbal / Easy Explanation (সহজ ব্যাখ্যা)",
+                "Structured / Bullet Points (মূল পয়েন্টসমূহ)",
+                "Visual / Diagrams (ছবি ও ডায়াগ্রাম)",
+                "Academic / Full Methodology (পূর্ণাঙ্গ গবেষণা পদ্ধতি)",
             ],
         )
         lang_pref = st.selectbox(
-            "ভাষা সহায়তা (Language Support)",
+            "ভাষা সহায়তা (Dual-Coding Language Support)",
             [
                 "English + Bengali Translation (দ্বিভাষিক)",
                 "English Only (শুধু ইংরেজি)",
@@ -448,8 +481,8 @@ with main_tab:
           "খ. পূর্ববর্তী জ্ঞান যাচাই (Domain Knowledge Pre-Test: AI in Education)"
       )
       st.write(
-          "নিচের ৫টি প্রশ্নের উত্তর দিন (এর মাধ্যমে আপনার প্রাথমিক জ্ঞানের স্তর"
-          " নির্ধারিত হবে):"
+          "নিচের ৫টি প্রশ্নের উত্তর দিন (এর মাধ্যমে আপনার Intrinsic Cognitive"
+          " Level নির্ধারিত হবে):"
       )
 
       q1 = st.radio(
@@ -529,10 +562,10 @@ with main_tab:
           st.session_state.knowledge_level = k_level
           st.session_state.user_profile = {
               "edu_level": edu_level,
-              "search_exp": search_exp,
-              "info_need": info_need,
+              "perceived_familiarity": perceived_familiarity,
+              "target_bloom": target_bloom,
               "preferred_subtopic": preferred_subtopic,
-              "format_pref": format_pref,
+              "learning_style": learning_style,
               "lang_pref": lang_pref,
               "knowledge_level": k_level,
           }
@@ -551,12 +584,11 @@ with main_tab:
     with col_header:
       if is_personalized:
         st.subheader(
-            "🔍 Personalized Information Retrieval System (Group B Mode)"
+            "🔍 Cognitive Personalized IR System (Group B Mode)"
         )
         st.caption(
-            f"আপনার প্রোফাইল (**{st.session_state.knowledge_level} Level**) ও"
-            " পছন্দ অনুযায়ী Hybrid BM25 + TF-IDF রি-র‍্যাঙ্কিং এবং তথ্য"
-            " আত্তীকরণ সহায়তা সক্রিয় আছে।"
+            f"আপনার জ্ঞানের স্তর (**{st.session_state.knowledge_level}**) ও"
+            f" ব্লুম লক্ষ্য (**{st.session_state.user_profile.get('target_bloom')}**) অনুযায়ী Hybrid BM25 + TF-IDF রি-র‍্যাঙ্কিং সক্রিয় আছে।"
         )
       else:
         st.subheader(
@@ -623,12 +655,10 @@ with main_tab:
           st.caption(f"👤 {row['authors_year']} | 🏷️ {row['sub_topic']}")
 
           if is_personalized:
-            c_badge1, c_badge2 = st.columns(2)
-            c_badge1.markdown(
-                f"📊 Complexity: **`{row['complexity_level']}`**"
-            )
-            c_badge2.markdown(
-                f"⏱️ Read Time: **`{row['estimated_read_time']} min`**"
+            st.caption(
+                f"📊 Complexity: **`{row['complexity_level']}`** | 🎯 Bloom:"
+                f" **`{row['bloom_level'].split(' (')[0]}`** | ⏱️"
+                f" **`{row['estimated_read_time']} min`**"
             )
 
           if st.button(
@@ -671,8 +701,24 @@ with main_tab:
             st.write(doc["abstract_en"])
           else:
             lang_pref = st.session_state.user_profile.get("lang_pref", "")
+            l_style = st.session_state.user_profile.get("learning_style", "")
+
             if "Bengali" in lang_pref and doc["title_bn"]:
               st.markdown(f"**বাংলা শিরোনাম:** {doc['title_bn']}")
+
+            # Cognitive Learning Style অনুযায়ী পছন্দের ফরম্যাট হাইলাইট (Extraneous Load হ্রাস)
+            if "Visual" in l_style and doc["image_url"]:
+              st.info("🎨 **Visual Learning Aid (আপনার পছন্দ অনুযায়ী):**")
+              st.image(
+                  str(doc["image_url"]),
+                  caption=str(doc["image_caption"]),
+                  width=350,
+              )
+            elif "Structured" in l_style:
+              st.success(
+                  "📌 **Structured Key Takeaways (আপনার পছন্দ অনুযায়ী):**\n\n"
+                  + str(doc["key_points"])
+              )
 
             tabs = st.tabs([
                 "💡 Easy Summary & Points",
@@ -722,7 +768,7 @@ with main_tab:
 
   elif st.session_state.stage == "posttest":
     st.header(
-        "ধাপ ৪: তথ্য আত্তীকরণ মূল্যায়ন (Post-Test & Assimilation Measurement)"
+        "ধাপ ৪: তথ্য আত্তীকরণ ও কগনিটিভ লোড মূল্যায়ন (Post-Test Evaluation)"
     )
     st.write(
         "আপনি যে ডকুমেন্টগুলো পড়েছেন তার ওপর ভিত্তি করে নিচের প্রশ্নগুলোর উত্তর"
@@ -730,7 +776,7 @@ with main_tab:
     )
 
     with st.form("posttest_form"):
-      st.subheader("১. বোধগম্যতা যাচাই (Understanding Test)")
+      st.subheader("১. বোধগম্যতা যাচাই (Understanding Test - Bloom Level 2)")
       u1 = st.radio(
           "ক. এআই-ভিত্তিক টিউটরিং সিস্টেম শিক্ষার্থীদের শেখার ক্ষেত্রে কীভাবে"
           " সাহায্য করে?",
@@ -763,7 +809,9 @@ with main_tab:
       )
 
       st.divider()
-      st.subheader("২. প্রয়োগ ও সারসংক্ষেপ লিখন (Application / Synthesis Task)")
+      st.subheader(
+          "২. প্রয়োগ ও সংশ্লেষণ (Application & Synthesis - Bloom Level 3–6)"
+      )
       synthesis_text = st.text_area(
           "আপনার পঠিত ডকুমেন্টগুলোর আলোকে নিজের ভাষায় লিখুন: কৃত্রিম বুদ্ধিমত্তা"
           " (AI) কীভাবে শিক্ষার্থীদের শেখার মান ও একাডেমিক ফলাফল উন্নত করতে"
@@ -773,8 +821,15 @@ with main_tab:
 
       st.divider()
       st.subheader(
-          "৩. সিস্টেম ব্যবহারযোগ্যতা ও সন্তুষ্টি (User Satisfaction - 5-Point"
-          " Likert Scale)"
+          "৩. Paas (1992) Cognitive Load Scale & User Satisfaction"
+      )
+      mental_effort_score = st.slider(
+          "🧠 Paas Mental Effort Rating (1 থেকে 9 স্কেল): তথ্যগুলো পড়ে বুঝতে"
+          " আপনার কতটুকু মানসিক পরিশ্রম করতে হয়েছে? (1 = অত্যন্ত কম পরিশ্রম,"
+          " 5 = মাঝারি, 9 = অত্যধিক মানসিক পরিশ্রম/চাপ)*",
+          1,
+          9,
+          5,
       )
       sat_ease = st.slider(
           "১. সিস্টেমটি ব্যবহার করা এবং তথ্য খুঁজে পাওয়া কতটা সহজ ছিল? (1 = খুব"
@@ -786,13 +841,6 @@ with main_tab:
       sat_assimilation = st.slider(
           "২. সিস্টেমের উপস্থাপনা (সারসংক্ষেপ/ফরম্যাট) বিষয়বস্তু দ্রুত বুঝতে কতটা"
           " সাহায্য করেছে? (1 = একদমই না, 5 = অত্যন্ত বেশি)",
-          1,
-          5,
-          4,
-      )
-      sat_cognitive = st.slider(
-          "৩. তথ্য পড়ার সময় আপনার মানসিক চাপ বা ক্লান্তি কতটা কম ছিল? (1 ="
-          " অনেক চাপ ছিল, 5 = একদমই চাপ ছিল না)",
           1,
           5,
           4,
@@ -841,9 +889,13 @@ with main_tab:
               "participant_id": st.session_state.participant_id,
               "group": st.session_state.group,
               "edu_level": st.session_state.user_profile.get("edu_level"),
-              "search_exp": st.session_state.user_profile.get("search_exp"),
-              "info_need": st.session_state.user_profile.get("info_need"),
-              "format_pref": st.session_state.user_profile.get("format_pref"),
+              "perceived_familiarity": st.session_state.user_profile.get(
+                  "perceived_familiarity"
+              ),
+              "target_bloom": st.session_state.user_profile.get("target_bloom"),
+              "learning_style": st.session_state.user_profile.get(
+                  "learning_style"
+              ),
               "lang_pref": st.session_state.user_profile.get("lang_pref"),
               "pretest_score": st.session_state.pretest_score,
               "knowledge_level": st.session_state.knowledge_level,
@@ -859,9 +911,9 @@ with main_tab:
               "understanding_score": u_score,
               "synthesis_word_count": len(synthesis_text.split()),
               "synthesis_response": synthesis_text.strip(),
+              "paas_mental_effort_1_to_9": mental_effort_score,
               "sat_ease_of_use": sat_ease,
               "sat_assimilation_help": sat_assimilation,
-              "sat_low_cognitive_load": sat_cognitive,
               "qualitative_feedback": open_feedback,
           }
 
@@ -898,7 +950,7 @@ with main_tab:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Pre-Test Score", f"{rec['pretest_score']} / 5")
     c2.metric("Understanding Score", f"{rec['understanding_score']} / 3")
-    c3.metric("Documents Read", f"{rec['unique_docs_read']} টি")
+    c3.metric("Mental Effort (Paas)", f"{rec['paas_mental_effort_1_to_9']} / 9")
     c4.metric("Reading Time", f"{rec['total_reading_time_sec']} sec")
 
     st.download_button(
@@ -915,12 +967,10 @@ with main_tab:
           st.session_state[key] = default_states[key]
       st.rerun()
 
-
 # ==============================================================================
 # TAB 2: PHASE 2 - 24-HOUR RETENTION TEST (ADMIN LOCKED BY DEFAULT)
 # ==============================================================================
 with retention_tab:
-  # যদি অ্যাডমিন আনলক না করে থাকেন তবে প্রশ্ন সম্পূর্ণ লুকানো থাকবে
   if not is_phase2_open:
     st.warning(
         "🔒 **Phase 2 (24-Hour Retention Test) বর্তমানে লক করা আছে।**"
@@ -931,8 +981,6 @@ with retention_tab:
         """)
     if st.button("🔄 স্ট্যাটাস রিফ্রেশ করুন (Check if Unlocked)"):
       st.rerun()
-
-  # শুধুমাত্র অ্যাডমিন আনলক করলেই নিচের ফর্মটি সবার সামনে দৃশ্যমান হবে
   else:
     st.header(
         "⏳ ২৪ ঘণ্টা পরের স্মৃতি ও তথ্য ধারণ পরীক্ষা (24-Hour Retention Test)"
